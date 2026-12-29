@@ -1164,30 +1164,18 @@ function shouldAutoOpenDoc(docId) {
   return false
 }
 
-const IMPORT_JOBS_STORAGE_KEY = "brokeatm-import-pending-jobs"
-
 function addPendingJobToStorage(jobId, filename) {
-  try {
-    const raw = localStorage.getItem(IMPORT_JOBS_STORAGE_KEY)
-    const jobs = raw ? JSON.parse(raw) : []
-    if (!jobs.find((j) => j.job_id === jobId)) {
-      jobs.push({ job_id: jobId, filename })
-      localStorage.setItem(IMPORT_JOBS_STORAGE_KEY, JSON.stringify(jobs))
-    }
-  } catch (_) {}
+  return _updatePendingImportJobs((jobs) => {
+    if (jobs.some((job) => job.job_id === jobId)) return jobs
+    return [...jobs, { job_id: jobId, filename }]
+  }).catch(() => {})
 }
 
 function removePendingJobFromStorage(jobId) {
-  try {
-    const raw = localStorage.getItem(IMPORT_JOBS_STORAGE_KEY)
-    if (!raw) return
-    const jobs = JSON.parse(raw).filter((j) => j.job_id !== jobId)
-    if (jobs.length) {
-      localStorage.setItem(IMPORT_JOBS_STORAGE_KEY, JSON.stringify(jobs))
-    } else {
-      localStorage.removeItem(IMPORT_JOBS_STORAGE_KEY)
-    }
-  } catch (_) {}
+  void _updatePendingImportJobs((jobs) => {
+    const pending = jobs.filter((job) => job.job_id !== jobId)
+    return pending.length === jobs.length ? jobs : pending
+  }).catch(() => {})
 }
 
 function applyPdfResult(doc, results) {
@@ -1407,10 +1395,14 @@ async function processQueue() {
       try {
         const jobId = doc.isPdfMode ? await submitPdfJob(doc) : await submitCsvJob(doc)
         if (!getDocById(doc.id)) continue
+        await addPendingJobToStorage(jobId, doc.filename)
+        if (!getDocById(doc.id)) {
+          removePendingJobFromStorage(jobId)
+          continue
+        }
         doc.jobId = jobId
         doc.status = "waiting"
         doc.file = null
-        addPendingJobToStorage(jobId, doc.filename)
         scheduleDraftSave()
         renderApp()
       } catch (error) {

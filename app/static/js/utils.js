@@ -206,6 +206,7 @@ function el(tag, attrs = {}, ...children) {
 }
 
 const _IMPORT_JOBS_STORAGE_KEY = "brokeatm-import-pending-jobs";
+let _pendingImportJobsDb;
 
 function _showImportReadyToast(count) {
   let toast = document.getElementById("__import-bg-toast");
@@ -222,44 +223,136 @@ function _showImportReadyToast(count) {
   toast._timer = setTimeout(() => toast.classList.remove("show"), 9000);
 }
 
-async function pollPendingImportJobs() {
-  const raw = localStorage.getItem(_IMPORT_JOBS_STORAGE_KEY);
-  if (!raw) return;
-  let pending;
-  try { pending = JSON.parse(raw); } catch (_) { localStorage.removeItem(_IMPORT_JOBS_STORAGE_KEY); return; }
-  if (!Array.isArray(pending) || !pending.length) { localStorage.removeItem(_IMPORT_JOBS_STORAGE_KEY); return; }
+function _openPendingImportJobs() {
+  _pendingImportJobsDb ??= new Promise((resolve, reject) => {
+    const request = indexedDB.open(_IMPORT_JOBS_STORAGE_KEY, 1);
+    request.onupgradeneeded = () => request.result.createObjectStore("queue");
+    request.onsuccess = () => {
+      const db = request.result;
+      db.onclose = () => { _pendingImportJobsDb = undefined; };
+      db.onversionchange = () => { db.close(); _pendingImportJobsDb = undefined; };
+      resolve(db);
+    };
+    request.onerror = () => reject(request.error);
+  }).catch(error => {
+    _pendingImportJobsDb = undefined;
+    throw error;
+  });
+  return _pendingImportJobsDb;
+}
 
-  const onImportPage = window.location.pathname === "/import" || window.location.pathname.startsWith("/import?");
-  let remaining = [...pending];
-  let doneCount = 0;
-
-  const interval = setInterval(async () => {
-    if (!remaining.length) { clearInterval(interval); return; }
-    const stillPending = [];
-    await Promise.all(remaining.map(async (job) => {
+async function _updatePendingImportJobs(update = jobs => jobs) {
+  const db = await _openPendingImportJobs();
+  return new Promise((resolve, reject) => {
+    // A read/write transaction serializes queue edits and completion claims between tabs.
+    const transaction = db.transaction("queue", "readwrite");
+    const store = transaction.objectStore("queue");
+    const read = store.get("jobs");
+    let jobs;
+    let snapshot;
+    read.onsuccess = () => {
+      // Old tabs can still enqueue after the first IndexedDB migration.
+      const current = read.result?.jobs ?? read.result ?? [];
+      // A legacy append can carry IDs that another tab has already completed.
+      // Remember only the IDs from the last snapshot until the old key clears.
+      const imported = read.result?.imported ?? [];
+      let legacyIds = imported;
+      let merged = current;
       try {
-        const res = await fetch(`/api/import/job/${job.job_id}`);
-        if (!res.ok) {
-          // 404 = job expired (server restart); drop it. Other errors = transient, keep retrying.
-          if (res.status !== 404) stillPending.push(job);
-          return;
+        snapshot = localStorage.getItem(_IMPORT_JOBS_STORAGE_KEY);
+        legacyIds = [];
+        const legacy = JSON.parse(snapshot);
+        if (Array.isArray(legacy)) {
+          const ids = new Set([...imported, ...current.map(job => job.job_id)]);
+          for (const job of legacy) {
+            if (typeof job?.job_id !== "string" || !job.job_id) continue;
+            legacyIds.push(job.job_id);
+            if (ids.has(job.job_id)) continue;
+            if (merged === current) merged = current.slice();
+            merged.push(job);
+            ids.add(job.job_id);
+          }
         }
-        const data = await res.json();
-        if (data.status === "pending") { stillPending.push(job); return; }
-        if (data.status === "done") doneCount++;
       } catch (_) {
-        stillPending.push(job);
+        // Clear malformed snapshots after commit. Unreadable storage is retried later.
       }
-    }));
-    remaining = stillPending;
-    if (remaining.length) {
-      localStorage.setItem(_IMPORT_JOBS_STORAGE_KEY, JSON.stringify(remaining));
-    } else {
-      localStorage.removeItem(_IMPORT_JOBS_STORAGE_KEY);
-      clearInterval(interval);
-      if (!onImportPage && doneCount > 0) _showImportReadyToast(doneCount);
+      jobs = update(merged);
+      if (read.result === undefined || jobs !== current || imported.length || legacyIds.length) {
+        store.put(legacyIds.length ? { jobs, imported: legacyIds } : jobs, "jobs");
+      }
+    };
+    transaction.oncomplete = () => {
+      // Leave concurrent legacy additions for the next merge.
+      try {
+        if (snapshot != null && localStorage.getItem(_IMPORT_JOBS_STORAGE_KEY) === snapshot) {
+          localStorage.removeItem(_IMPORT_JOBS_STORAGE_KEY);
+        }
+      } catch (_) {}
+      resolve(jobs);
+    };
+    transaction.onabort = () => reject(transaction.error ?? new Error("Import queue transaction aborted."));
+  });
+}
+
+const _IMPORT_JOB_MAX_FAILURES = 5;
+let _importJobPollRunning = false;
+
+async function pollPendingImportJobs() {
+  if (_importJobPollRunning) return;
+
+  const onImportPage = window.location.pathname === "/import";
+  const delay = onImportPage ? 2000 : 5000;
+  const failures = new Map();
+  const completed = new Set();
+  const canPoll = job => (failures.get(job.job_id) ?? 0) < _IMPORT_JOB_MAX_FAILURES;
+
+  _importJobPollRunning = true;
+  try {
+    let jobs = await _updatePendingImportJobs();
+    while (jobs.some(canPoll)) {
+      await new Promise(resolve => setTimeout(resolve, delay));
+      jobs = await _updatePendingImportJobs();
+      const ids = new Set(jobs.filter(canPoll).map(job => job.job_id));
+      const finished = new Map();
+      await Promise.all([...ids].map(async jobId => {
+        let status;
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 15000);
+        try {
+          const res = await fetch(`/api/import/job/${jobId}`, { signal: controller.signal });
+          if (res.ok) status = (await res.json()).status;
+          if (res.status === 404) status = "error";
+        } catch (_) {
+          // Network, timeout, and response errors use the same retry budget.
+        } finally {
+          clearTimeout(timeout);
+        }
+
+        if (status === "pending" || status === "done" || status === "error") {
+          failures.delete(jobId);
+        } else {
+          failures.set(jobId, (failures.get(jobId) ?? 0) + 1);
+        }
+        if (status === "done" || status === "error") finished.set(jobId, status);
+      }));
+
+      const claimed = [];
+      jobs = await _updatePendingImportJobs(current => {
+        const pending = current.filter(job => !finished.has(job.job_id));
+        if (pending.length === current.length) return current;
+        for (const { job_id } of current) {
+          if (finished.get(job_id) === "done") claimed.push(job_id);
+        }
+        return pending;
+      });
+      for (const jobId of claimed) completed.add(jobId);
     }
-  }, onImportPage ? 2000 : 5000);
+  } catch (_) {
+    // Foreground imports still work when browser storage is unavailable.
+  } finally {
+    _importJobPollRunning = false;
+  }
+  if (!onImportPage && completed.size) _showImportReadyToast(completed.size);
 }
 
 document.addEventListener("DOMContentLoaded", () => { void pollPendingImportJobs(); });
