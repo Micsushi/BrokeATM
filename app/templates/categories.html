@@ -37,7 +37,14 @@
       background: color-mix(in srgb, var(--accent) 8%, var(--surface));
     }
     .cat-card-header { display: flex; align-items: center; gap: 0.6rem; }
-    .cat-dot { width: 12px; height: 12px; border-radius: 50%; flex-shrink: 0; cursor: pointer; }
+    .cat-dot { position: relative; width: 12px; height: 12px; border-radius: 50%; flex-shrink: 0; }
+    .cat-dot .color-swatch-input { opacity: 0; }
+    .cat-dot:has(> input:focus-visible),
+    .color-swatch-wrap:has(> input:focus-visible),
+    .cat-checkbox:focus-visible {
+      outline: 2px solid var(--accent-hover);
+      outline-offset: 3px;
+    }
     .cat-name { font-weight: 600; font-size: 0.98rem; flex: 1; }
     .cat-meta { font-size: var(--font-size-caption); color: var(--text-muted); }
     .cat-keywords {
@@ -94,6 +101,7 @@
       display: inline-block;
       width: var(--btn-height-sm);
       height: var(--btn-height-sm);
+      border-radius: 8px;
     }
     .color-swatch-input {
       position: absolute;
@@ -106,6 +114,7 @@
       opacity: 1;
       border-radius: 8px;
     }
+    .color-swatch-input:focus-visible { outline: none; }
     .color-swatch-btn {
       width: 100%; height: 100%;
       border-radius: 8px;
@@ -275,20 +284,19 @@
     <div id="add-conflicts" class="hidden" style="margin-bottom:0.75rem"></div>
     <div class="add-form">
       <div class="form-group">
-        <label>Name</label>
+        <label for="new-name">Name</label>
         <input type="text" id="new-name" placeholder="e.g. groceries" />
       </div>
       <div class="form-group">
-        <label>Keywords <span class="keyword-note">(one per line)</span></label>
+        <label for="new-keywords">Keywords <span class="keyword-note">(one per line)</span></label>
         <textarea class="mono-textarea keyword-textarea" id="new-keywords" rows="3"
           placeholder="e.g. fruit&#10;e.g. veggies"></textarea>
       </div>
       <div class="form-group add-color-group">
-        <label>Color</label>
+        <label for="new-color">Color</label>
         <div class="color-swatch-wrap">
           <input type="color" id="new-color" value="#6366f1"
-            class="color-swatch-input"
-            tabindex="-1" />
+            class="color-swatch-input" />
           <div class="color-swatch-btn" id="new-color-swatch"
             style="position:absolute;inset:0;pointer-events:none;z-index:1"></div>
         </div>
@@ -303,11 +311,11 @@
   <div class="flex items-center justify-between mb-1 categories-topbar">
     <span id="cat-count" class="text-muted categories-count"></span>
     <div class="categories-toolbar-controls">
-      <select id="sort-cats" class="categories-sort">
+      <select id="sort-cats" class="categories-sort" aria-label="Sort categories">
         <option value="alpha">A to Z</option>
         <option value="created">Newest first</option>
       </select>
-      <input class="categories-search" type="text" id="search-cats" placeholder="🔍 Search…" />
+      <input class="categories-search" type="text" id="search-cats" aria-label="Search categories" placeholder="🔍 Search…" />
     </div>
   </div>
 
@@ -335,7 +343,7 @@
       Move all transactions from <strong id="merge-from-name"></strong> into another category, then delete it.
     </p>
     <div>
-      <label>Merge into</label>
+      <label for="merge-target">Merge into</label>
       <select id="merge-target" class="merge-select w-full"></select>
     </div>
     <div class="modal-actions">
@@ -356,11 +364,11 @@
     <div id="bulk-merge-error" class="hidden" style="margin-bottom:0.75rem"></div>
     <div class="bulk-merge-form">
       <div class="form-group">
-        <label>New category name</label>
+        <label for="bulk-merge-name">New category name</label>
         <input type="text" id="bulk-merge-name" placeholder="e.g. combined" />
       </div>
       <div class="form-group">
-        <label>Color</label>
+        <label for="bulk-merge-color">Color</label>
         <div class="color-swatch-wrap">
           <input type="color" id="bulk-merge-color" value="#6366f1"
             class="color-swatch-input" />
@@ -398,7 +406,7 @@
     <div id="kw-conflicts" class="hidden" style="margin-bottom:0.75rem"></div>
     <div id="kw-shadow-warnings" class="hidden" style="margin-bottom:0.75rem"></div>
     <div>
-      <label>Keywords <span class="keyword-note">(one per line)</span></label>
+      <label for="kw-input">Keywords <span class="keyword-note">(one per line)</span></label>
       <textarea class="mono-textarea" id="kw-input" rows="8"
         style="width:100%;resize:vertical"
         placeholder="uber&#10;lyft&#10;taxi&#10;transit"></textarea>
@@ -422,6 +430,7 @@ let allStats = [];
 let mergingId = null;
 let newlyAddedId = null;
 let selectedIds = new Set();
+const pendingColors = new Map();
 
 
 function renderFormIssues(el, title, lines) {
@@ -473,6 +482,10 @@ function sortedStats(stats) {
   return copy;
 }
 
+function savedCategoryColor(category) {
+  return (category.color || "#6366f1").toLowerCase();
+}
+
 function renderGrid(stats) {
   const grid = document.getElementById("cat-grid");
   const filter = document.getElementById("search-cats").value.toLowerCase();
@@ -486,13 +499,17 @@ function renderGrid(stats) {
 
   grid.innerHTML = filtered.map(c => {
     const isSelected = selectedIds.has(c.id);
+    const color = pendingColors.get(c.id) ?? savedCategoryColor(c);
     return `
     <div class="cat-card${isSelected ? " selected" : ""}" data-id="${c.id}">
       <div class="cat-card-header">
         <input type="checkbox" class="cat-checkbox" ${isSelected ? "checked" : ""}
-          onchange="toggleSelect(${c.id})" />
-        <span class="cat-dot" style="background:${c.color || '#6366f1'}" title="Click to change color"
-          onclick="pickColor(${c.id}, this)"></span>
+          aria-label="Select ${escHtml(c.name)}" onchange="toggleSelect(${c.id}, this)" />
+        <span class="cat-dot" style="background:${escHtml(color)}">
+          <input type="color" class="color-swatch-input" value="${escHtml(color)}"
+            aria-label="Change color for ${escHtml(c.name)}" title="Change color"
+            onchange="saveColor(${c.id}, this)" />
+        </span>
         <span class="cat-name" id="name-${c.id}">${escHtml(c.name)}</span>
       </div>
       <div class="cat-meta">${c.tx_count} transaction${c.tx_count !== 1 ? "s" : ""} · ${fmtCurrency(c.total)}</div>
@@ -525,13 +542,13 @@ document.getElementById("btn-select-all").addEventListener("click", () => {
   updateBulkBar();
 });
 
-function toggleSelect(id) {
-  if (selectedIds.has(id)) {
-    selectedIds.delete(id);
-  } else {
+function toggleSelect(id, checkbox) {
+  if (checkbox.checked) {
     selectedIds.add(id);
+  } else {
+    selectedIds.delete(id);
   }
-  renderGrid(allStats);
+  checkbox.closest(".cat-card").classList.toggle("selected", checkbox.checked);
   updateBulkBar();
 }
 
@@ -734,26 +751,38 @@ function startRename(id) {
 }
 
 
-function pickColor(id, dotEl) {
-  const picker = document.createElement("input");
-  picker.type = "color";
-  picker.value = dotEl.style.background || "#6366f1";
-  picker.style.position = "absolute";
-  picker.style.opacity = "0";
-  picker.style.width = "0";
-  document.body.appendChild(picker);
-  picker.click();
-  picker.addEventListener("change", async () => {
-    const color = picker.value;
+async function saveColor(id, picker) {
+  let category = allStats.find(c => c.id === id);
+  if (!category) return;
+  const color = picker.value;
+  const pending = pendingColors.get(id);
+  if (color === (pending ?? savedCategoryColor(category))) return;
+
+  pendingColors.set(id, color);
+  picker.parentElement.style.background = color;
+  if (pending !== undefined) return;
+
+  // Only the first change drains this category's latest choice.
+  while (category && pendingColors.get(id) !== savedCategoryColor(category)) {
+    const next = pendingColors.get(id);
     try {
-      await API.updateCategory(id, { color });
-      dotEl.style.background = color;
+      await API.updateCategory(id, { color: next });
+      category = allStats.find(c => c.id === id);
+      if (category) category.color = next;
     } catch (e) {
+      category = allStats.find(c => c.id === id);
+      if (pendingColors.get(id) !== next) continue;
+
+      const currentPicker = document.querySelector(`[data-id="${id}"] .cat-dot input`);
+      if (currentPicker && category) {
+        currentPicker.value = savedCategoryColor(category);
+        currentPicker.parentElement.style.background = currentPicker.value;
+      }
       showAlert(document.getElementById("alerts"), e.message, "error");
+      break;
     }
-    picker.remove();
-  });
-  picker.addEventListener("blur", () => picker.remove());
+  }
+  pendingColors.delete(id);
 }
 
 
