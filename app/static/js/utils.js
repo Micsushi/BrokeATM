@@ -297,11 +297,35 @@ async function _updatePendingImportJobs(update = jobs => jobs) {
 const _IMPORT_JOB_MAX_FAILURES = 5;
 let _importJobPollRunning = false;
 
-async function pollPendingImportJobs() {
-  if (_importJobPollRunning) return;
+async function _fetchImportJob(jobId) {
+  const controller = new AbortController();
+  const deadline = new Promise(resolve => {
+    controller.signal.addEventListener("abort", () => resolve(null), { once: true });
+  });
+  const timeout = setTimeout(() => controller.abort(), 15000);
+  const readJob = async () => {
+    const response = await fetch(`/api/import/job/${jobId}`, { signal: controller.signal });
+    if (controller.signal.aborted) return null;
+    if (response.status === 404) return { status: "error", expired: true };
+    if (!response.ok) return null;
 
-  const onImportPage = window.location.pathname === "/import";
-  const delay = onImportPage ? 2000 : 5000;
+    const job = await response.json();
+    return ["pending", "done", "error"].includes(job?.status) ? job : null;
+  };
+
+  try {
+    // The auth wrapper can wait for a session before native fetch sees the signal.
+    return await Promise.race([readJob(), deadline]);
+  } catch (_) {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function pollPendingImportJobs() {
+  if (_importJobPollRunning || window.location.pathname === "/import") return;
+
   const failures = new Map();
   const completed = new Set();
   const canPoll = job => (failures.get(job.job_id) ?? 0) < _IMPORT_JOB_MAX_FAILURES;
@@ -310,25 +334,13 @@ async function pollPendingImportJobs() {
   try {
     let jobs = await _updatePendingImportJobs();
     while (jobs.some(canPoll)) {
-      await new Promise(resolve => setTimeout(resolve, delay));
+      await new Promise(resolve => setTimeout(resolve, 5000));
       jobs = await _updatePendingImportJobs();
       const ids = new Set(jobs.filter(canPoll).map(job => job.job_id));
       const finished = new Map();
       await Promise.all([...ids].map(async jobId => {
-        let status;
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 15000);
-        try {
-          const res = await fetch(`/api/import/job/${jobId}`, { signal: controller.signal });
-          if (res.ok) status = (await res.json()).status;
-          if (res.status === 404) status = "error";
-        } catch (_) {
-          // Network, timeout, and response errors use the same retry budget.
-        } finally {
-          clearTimeout(timeout);
-        }
-
-        if (status === "pending" || status === "done" || status === "error") {
+        const status = (await _fetchImportJob(jobId))?.status;
+        if (status) {
           failures.delete(jobId);
         } else {
           failures.set(jobId, (failures.get(jobId) ?? 0) + 1);
@@ -352,7 +364,7 @@ async function pollPendingImportJobs() {
   } finally {
     _importJobPollRunning = false;
   }
-  if (!onImportPage && completed.size) _showImportReadyToast(completed.size);
+  if (completed.size) _showImportReadyToast(completed.size);
 }
 
 document.addEventListener("DOMContentLoaded", () => { void pollPendingImportJobs(); });

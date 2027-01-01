@@ -286,7 +286,7 @@ async function restoreImportDraft() {
   restoringDraft = true
   try {
     importDocs = record.importDocs.map((doc, index) => {
-      const hasActiveJob = !!(doc.jobId) && doc.status === "waiting"
+      const hasActiveJob = !!doc.jobId && ["waiting", "error"].includes(doc.status)
       const status = hasActiveJob ? "waiting" :
                      (doc.status === "processing" || doc.status === "queued") ? "queued" : doc.status
       const fileMeta = fileMetaMap.get(doc.id)
@@ -303,7 +303,7 @@ async function restoreImportDraft() {
         selectedParserId: doc.selectedParserId || null,
         parsedData: doc.parsedData || null,
         reviewRows: doc.reviewRows || [],
-        errorMessage: doc.status === "error" ? (doc.errorMessage || "") : "",
+        errorMessage: status === "error" ? (doc.errorMessage || "") : "",
         hasStoredFile: !!doc.hasStoredFile,
         jobId: hasActiveJob ? doc.jobId : null,
       }
@@ -387,9 +387,7 @@ async function restoreImportDraft() {
   } finally {
     restoringDraft = false
   }
-  if (importDocs.some((d) => d.status === "waiting" && d.jobId)) {
-    startJobPoller()
-  }
+  startJobPoller()
   return true
 }
 
@@ -1109,7 +1107,8 @@ function removeImportDoc(docId) {
   if (index < 0) return
   const wasActive = activeDocId === docId
   const wasOnUpload = currentStep === 1
-  importDocs.splice(index, 1)
+  const [removed] = importDocs.splice(index, 1)
+  if (removed.jobId) removePendingJobFromStorage(removed.jobId)
   void deleteDraftFiles([docId])
   if (doneSummary && importDocs.length) doneSummary = null
   if (!wasActive) {
@@ -1274,108 +1273,83 @@ async function submitPdfJob(doc) {
 
 let _jobPollInterval = null
 let _pollInFlight = false
+const _jobPollFailures = new WeakMap()
 
-function startJobPoller() {
-  if (_jobPollInterval) return
-  if (!importDocs.some((d) => d.status === "waiting" && d.jobId)) return
-  _jobPollInterval = setInterval(() => { void pollWaitingJobs() }, 2000)
+function hasWaitingJob(doc) {
+  return doc.status === "waiting" && !!doc.jobId
 }
 
-function stopJobPoller() {
-  if (_jobPollInterval) {
-    clearInterval(_jobPollInterval)
-    _jobPollInterval = null
-  }
-  _pollInFlight = false
+function isCurrentWaitingJob(doc, jobId) {
+  return getDocById(doc.id) === doc && hasWaitingJob(doc) && doc.jobId === jobId
+}
+
+function startJobPoller() {
+  if (_jobPollInterval || !importDocs.some(hasWaitingJob)) return
+  _jobPollInterval = setInterval(() => { void pollWaitingJobs() }, 2000)
 }
 
 async function pollWaitingJobs() {
   if (_pollInFlight) return
   _pollInFlight = true
   try {
-    const waiting = importDocs.filter((d) => d.status === "waiting" && d.jobId)
-    if (!waiting.length) {
-      stopJobPoller()
-      return
-    }
-    for (const doc of waiting) {
-      // Recheck because a previous iteration may have resolved this document.
-      if (doc.status !== "waiting" || !doc.jobId) continue
-      let jobData
-      try {
-        const resp = await fetch(`/api/import/job/${doc.jobId}`)
-        if (!resp.ok) {
-          if (resp.status === 404) {
-            doc.status = "error"
-            doc.errorMessage = "Processing expired. Add the file again."
-            removePendingJobFromStorage(doc.jobId)
-            doc.jobId = null
-            showAlert(alertsEl, `${doc.filename}: ${doc.errorMessage}`, "error")
-            scheduleDraftSave()
-            renderApp()
-          }
-          continue
+    for (const doc of importDocs.filter(hasWaitingJob)) {
+      const jobId = doc.jobId
+      if (!isCurrentWaitingJob(doc, jobId)) continue
+      const job = await _fetchImportJob(jobId)
+      if (!isCurrentWaitingJob(doc, jobId)) continue
+
+      if (!job) {
+        const failures = (_jobPollFailures.get(doc) ?? 0) + 1
+        _jobPollFailures.set(doc, failures)
+        if (failures >= _IMPORT_JOB_MAX_FAILURES) {
+          doc.status = "error"
+          doc.errorMessage = "Could not check processing status. Reload this page to resume checking this file."
+          scheduleDraftSave()
+          renderApp()
         }
-        jobData = await resp.json()
-      } catch (_) {
         continue
       }
-    if (jobData.status === "pending") continue
-    if (jobData.status === "done") {
-      try {
-        if (doc.isPdfMode) {
-          applyPdfResult(doc, jobData.result)
-        } else {
-          applyCsvResult(doc, jobData.result)
+
+      _jobPollFailures.delete(doc)
+      if (job.status === "pending") continue
+
+      if (job.status === "done") {
+        try {
+          if (doc.isPdfMode) {
+            applyPdfResult(doc, job.result)
+          } else {
+            applyCsvResult(doc, job.result)
+          }
+          doc.status = "ready"
+          doc.file = null
+        } catch (error) {
+          doc.status = "error"
+          doc.errorMessage = error.message || "Parse failed."
         }
-        if (!getDocById(doc.id)) continue
-        doc.status = "ready"
-        doc.file = null
-        removePendingJobFromStorage(doc.jobId)
-        doc.jobId = null
-        scheduleDraftSave()
-        if (shouldAutoOpenDoc(doc.id)) {
-          activateDoc(doc.id, {
-            step: currentStep === 1 ? 2 : currentStep,
-            replaceHistory: currentStep > 1,
-            pushHistory: true,
-          })
-        } else {
-          renderApp()
-        }
-      } catch (err) {
-        if (!getDocById(doc.id)) continue
+      } else {
         doc.status = "error"
-        doc.errorMessage = err.message || "Parse failed."
-        removePendingJobFromStorage(doc.jobId)
-        doc.jobId = null
-        showAlert(alertsEl, `${doc.filename}: ${doc.errorMessage}`, "error")
-        scheduleDraftSave()
-        if (shouldAutoOpenDoc(doc.id)) {
-          activateDoc(doc.id, { step: 2, replaceHistory: currentStep !== 1, pushHistory: true })
-        } else {
-          renderApp()
-        }
+        doc.errorMessage = job.expired ? "Processing expired. Add the file again." : job.error || "Parse failed."
       }
-    } else if (jobData.status === "error") {
-      if (!getDocById(doc.id)) continue
-      doc.status = "error"
-      doc.errorMessage = jobData.error || "Parse failed."
-      removePendingJobFromStorage(doc.jobId)
+
+      removePendingJobFromStorage(jobId)
       doc.jobId = null
-      showAlert(alertsEl, `${doc.filename}: ${doc.errorMessage}`, "error")
       scheduleDraftSave()
-      if (shouldAutoOpenDoc(doc.id)) {
-        activateDoc(doc.id, { step: 2, replaceHistory: currentStep !== 1, pushHistory: true })
+      if (doc.status === "error") showAlert(alertsEl, `${doc.filename}: ${doc.errorMessage}`, "error")
+      if (!job.expired && shouldAutoOpenDoc(doc.id)) {
+        activateDoc(doc.id, {
+          step: doc.status === "error" || currentStep === 1 ? 2 : currentStep,
+          replaceHistory: currentStep > 1,
+          pushHistory: true,
+        })
       } else {
         renderApp()
       }
     }
-  }
-    if (!importDocs.some((d) => d.status === "waiting")) {
-      stopJobPoller()
-    }
   } finally {
+    if (!importDocs.some(hasWaitingJob)) {
+      clearInterval(_jobPollInterval)
+      _jobPollInterval = null
+    }
     _pollInFlight = false
   }
 }
@@ -2458,6 +2432,9 @@ async function handleQueuePrimaryAction() {
 }
 
 function resetImport() {
+  for (const doc of importDocs) {
+    if (doc.jobId) removePendingJobFromStorage(doc.jobId)
+  }
   importDocs = []
   activeDocId = null
   currentStep = 1
